@@ -7,6 +7,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
 <style>
   @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 
@@ -2502,7 +2503,7 @@
     </div>
     <div class="modal-body">
       <div class="info-box">
-        <b>Langsung Main &amp; Ketemu Online:</b> siapa pun yang membuka game ini di HP Android atau browser mana pun otomatis terhubung ke dunia yang sama — tanpa buat room atau kode server!<br>
+        <b>Online Global Tanpa Host:</b> siapa pun yang membuka game ini di HP Android, paket data, Wi-Fi, atau browser mana pun langsung terhubung ke dunia yang sama lewat server pub/sub WSS — tanpa host, tanpa room, dan tidak putus walau pemain lain keluar!<br>
         <div id="p2p-status" class="status-pill" style="margin-top:6px;">Menghubungkan online...</div>
       </div>
       <div class="field">
@@ -5283,16 +5284,28 @@ window.addEventListener('error', function(e) {
   let isRoomHost = false;
   let hostConn = null;
   const clientConns = new Map();
+  const MQTT_BROKERS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt'
+  ];
+  const MQTT_TOPIC_MSG = 'sakura-rp-indonesia/world-v1/msg';
+  const MQTT_TOPIC_SKIN = 'sakura-rp-indonesia/world-v1/skin';
+  let mqttClient = null;
+  let mqttBrokerIdx = 0;
+  let mqttConnected = false;
   const GLOBAL_WORLD_PREFIX = 'sakurarpg-global-world-v2-slot-';
   const GLOBAL_ICE_CONFIG = {
+    iceCandidatePoolSize: 4,
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' }
+      { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' }
     ]
   };
   let activeWorldSlot = 1;
   let reconnectTimer = null;
+  let connectWatchdog = null;
   let isPageClosing = false;
 
   function setP2pStatus(txt, isErr = false) {
@@ -5324,12 +5337,11 @@ window.addEventListener('error', function(e) {
 
   function broadcastOnline(msg) {
     if (bc) { try { bc.postMessage(msg); } catch (_) {} }
-    if (isRoomHost) {
-      clientConns.forEach(c => {
-        if (c && c.open) { try { c.send(msg); } catch (_) {} }
-      });
-    } else if (hostConn && hostConn.open) {
-      try { hostConn.send(msg); } catch (_) {}
+    if (mqttClient && mqttConnected) {
+      try {
+        const topic = (msg && (msg.type === 'skin_meta' || msg.type === 'skin_chunk')) ? MQTT_TOPIC_SKIN : MQTT_TOPIC_MSG;
+        mqttClient.publish(topic, JSON.stringify(msg), { qos: 0 });
+      } catch (_) {}
     }
   }
 
@@ -5342,14 +5354,7 @@ window.addEventListener('error', function(e) {
       }
       return;
     }
-    // Host relays every player's message to all other connected players
-    if (isRoomHost && fromConn) {
-      clientConns.forEach(c => {
-        if (c && c.open && c !== fromConn) {
-          try { c.send(msg); } catch (_) {}
-        }
-      });
-    }
+    // Hostless mode: broker delivers every player's message to all peers directly.
     if (msg.type === 'state') {
       if (!remotePeers.has(msg.id)) {
         if (remotePeers.size >= 9) return;
@@ -5518,10 +5523,12 @@ window.addEventListener('error', function(e) {
 
   function cleanupPeer() {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
+    mqttConnected = false;
+    if (mqttClient) { try { mqttClient.end(true); } catch (_) {} mqttClient = null; }
     if (hostConn) { try { hostConn.close(); } catch (_) {} hostConn = null; }
     clientConns.forEach(c => { try { c.close(); } catch (_) {} });
     clientConns.clear();
-    if (peerObj) { try { peerObj.destroy(); } catch (_) {} peerObj = null; }
     isRoomHost = false;
   }
 
@@ -5529,102 +5536,88 @@ window.addEventListener('error', function(e) {
     if (isPageClosing || reconnectTimer) return;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
+      mqttBrokerIdx = (mqttBrokerIdx + 1) % MQTT_BROKERS.length;
       connectGlobalOnline(activeWorldSlot);
-    }, delayMs || (1400 + Math.random() * 1200));
+    }, delayMs || 1800);
   }
 
-  function connectGlobalOnline(slot = 1) {
+  function connectGlobalOnline() {
     cleanupPeer();
-    activeWorldSlot = slot;
     if (!bc && typeof BroadcastChannel === 'function') {
       bc = new BroadcastChannel('sakura_rp_global_world_v2');
       bc.onmessage = (ev) => handleIncomingRoomMsg(ev.data, null);
     }
-    if (typeof Peer !== 'function') {
-      setP2pStatus('Mode lokal (tab sama) — koneksi internet/PeerJS tidak tersedia', true);
+    if (typeof mqtt !== 'object' || typeof mqtt.connect !== 'function') {
+      setP2pStatus('Mode lokal (tab sama) — library MQTT belum termuat', true);
       return;
     }
-    const hostId = GLOBAL_WORLD_PREFIX + slot;
-    setP2pStatus('🟡 Menghubungkan ke dunia online...');
-
-    const setupClient = () => {
-      try {
-        const cPeer = new Peer({ config: GLOBAL_ICE_CONFIG });
-        peerObj = cPeer;
-        bindPeerVoiceCalls(cPeer);
-        cPeer.on('open', () => {
-          const conn = cPeer.connect(hostId, { reliable: true });
-          hostConn = conn;
-          conn.on('open', () => {
-            isRoomHost = false;
-            setP2pStatus('🟢 Online · Langsung terhubung ke semua pemain');
-            sendMyStateNow();
-            broadcastOnline({ type: 'req_state', id: myPeerId });
-            renderMabarList();
-            if (typeof callAllConnectedPeersWithMic === 'function' && micEnabled) setTimeout(callAllConnectedPeersWithMic, 500);
-          if (typeof shareMyVrmSkinNow === 'function' && currentPlayerVrm) setTimeout(() => shareMyVrmSkinNow(true), 1200);
-          });
-          conn.on('data', (data) => handleIncomingRoomMsg(data, null));
-          conn.on('close', () => {
-            setP2pStatus('🟡 Menyambung ulang otomatis...');
-            scheduleReconnect(1100 + Math.random() * 1200);
-          });
-          conn.on('error', () => {
-            setP2pStatus('🟡 Menyambung ulang otomatis...');
-            scheduleReconnect(1500 + Math.random() * 1200);
-          });
-        });
-        cPeer.on('error', () => {
-          setP2pStatus('🟡 Koneksi terganggu, mencoba lagi...', true);
-          scheduleReconnect(2200 + Math.random() * 1200);
-        });
-      } catch (_) {
-        scheduleReconnect(2500);
-      }
-    };
+    const url = MQTT_BROKERS[mqttBrokerIdx % MQTT_BROKERS.length];
+    const brokerName = url.includes('emqx') ? 'EMQX' : 'HiveMQ';
+    setP2pStatus('🟡 Menghubungkan tanpa host (' + brokerName + ')...');
 
     try {
-      const p = new Peer(hostId, { config: GLOBAL_ICE_CONFIG });
-      peerObj = p;
-      bindPeerVoiceCalls(p);
-      p.on('open', () => {
-        isRoomHost = true;
-        setP2pStatus('🟢 Online · Langsung terhubung ke semua pemain');
-        sendMyStateNow();
-        renderMabarList();
+      const client = mqtt.connect(url, {
+        clientId: 'sakura_' + myPeerId + '_' + Math.floor(Math.random() * 9999),
+        clean: true,
+        connectTimeout: 7000,
+        reconnectPeriod: 0,
+        keepalive: 25
       });
-      p.on('connection', (conn) => {
-        if (clientConns.size >= 9) {
-          conn.on('open', () => {
-            try { conn.send({ type: 'slot_full' }); } catch (_) {}
-            setTimeout(() => { try { conn.close(); } catch (_) {} }, 150);
-          });
-          return;
-        }
-        conn.on('open', () => {
-          clientConns.set(conn.peer, conn);
+      mqttClient = client;
+
+      connectWatchdog = setTimeout(() => {
+        if (mqttConnected || isPageClosing) return;
+        setP2pStatus('🔴 Server ' + brokerName + ' lambat, beralih ke cadangan...', true);
+        scheduleReconnect(600);
+      }, 7500);
+
+      client.on('connect', () => {
+        mqttConnected = true;
+        if (connectWatchdog) { clearTimeout(connectWatchdog); connectWatchdog = null; }
+        client.subscribe([MQTT_TOPIC_MSG, MQTT_TOPIC_SKIN], { qos: 0 }, () => {
+          setP2pStatus('🟢 Online · Tanpa Host (' + brokerName + ')');
           sendMyStateNow();
-          try { broadcastOnline({ type: 'req_state', id: myPeerId }); } catch (_) {}
-          if (typeof callAllConnectedPeersWithMic === 'function' && micEnabled) setTimeout(callAllConnectedPeersWithMic, 500);
-          if (typeof shareMyVrmSkinNow === 'function' && currentPlayerVrm) setTimeout(() => shareMyVrmSkinNow(true), 1200);
-        });
-        conn.on('data', (data) => handleIncomingRoomMsg(data, conn));
-        conn.on('close', () => {
-          clientConns.delete(conn.peer);
+          broadcastOnline({ type: 'req_state', id: myPeerId });
+          renderMabarList();
+          if (typeof shareMyVrmSkinNow === 'function' && currentPlayerVrm) {
+            setTimeout(() => shareMyVrmSkinNow(true), 900);
+          }
         });
       });
-      p.on('error', (err) => {
-        if (err && err.type === 'unavailable-id') {
-          try { p.destroy(); } catch (_) {}
-          peerObj = null;
-          setupClient();
-        } else {
-          setP2pStatus('🟡 Koneksi online terganggu, mencoba lagi...', true);
-          scheduleReconnect(2200 + Math.random() * 1200);
+
+      client.on('message', (_topic, payload) => {
+        try {
+          const data = JSON.parse(payload.toString());
+          handleIncomingRoomMsg(data, null);
+        } catch (_) {}
+      });
+
+      client.on('error', () => {
+        if (!mqttConnected && !isPageClosing) {
+          setP2pStatus('🔴 Gagal ' + brokerName + ', beralih ke server cadangan...', true);
+          scheduleReconnect(1000);
+        }
+      });
+
+      client.on('close', () => {
+        if (mqttConnected && !isPageClosing) {
+          mqttConnected = false;
+          setP2pStatus('🟡 Terputus, menyambung ulang otomatis...');
+          scheduleReconnect(1400);
         }
       });
     } catch (_) {
-      scheduleReconnect(2500);
+      setP2pStatus('🔴 Gagal membuka koneksi WSS, mencoba ulang...', true);
+      scheduleReconnect(2000);
+    }
+
+    // Optional PeerJS background setup purely for voice mic calls (never blocks online world!)
+    if (!peerObj && typeof Peer === 'function') {
+      try {
+        const vp = new Peer(myPeerId, { secure: true, config: GLOBAL_ICE_CONFIG });
+        peerObj = vp;
+        bindPeerVoiceCalls(vp);
+      } catch (_) {}
     }
   }
 
@@ -5680,8 +5673,8 @@ window.addEventListener('error', function(e) {
   }
 
   function ensureGlobalOnline() {
-    if (!peerObj || peerObj.destroyed) {
-      connectGlobalOnline(activeWorldSlot);
+    if (!mqttClient || !mqttConnected) {
+      connectGlobalOnline();
     }
     renderMabarList();
   }
@@ -6397,11 +6390,22 @@ window.addEventListener('error', function(e) {
     } catch (_) {}
   }
 
-  // Heartbeat discovery so players find each other reliably on mobile networks
+  // Heartbeat discovery & ghost-player cleanup (hostless MQTT)
   setInterval(() => {
-    if (peerObj && !peerObj.destroyed && !document.body.classList.contains('in-lobby')) {
+    if (mqttConnected && !document.body.classList.contains('in-lobby')) {
       sendMyStateNow();
     }
+    const now = performance.now();
+    let changed = false;
+    remotePeers.forEach((p, pid) => {
+      if (now - (p.lastSeen || 0) > 15000) {
+        if (p.rig && p.rig.root) scene.remove(p.rig.root);
+        if (p.label) p.label.remove();
+        remotePeers.delete(pid);
+        changed = true;
+      }
+    });
+    if (changed) renderMabarList();
   }, 3200);
 
   function toggleMapJakartaTeras() {
@@ -6881,6 +6885,12 @@ window.addEventListener('error', function(e) {
       broadcastOnline({ type: 'chat', id: myPeerId, name: state.playerName, text: txt });
       sfxChat();
     });
+  });
+  window.addEventListener('online', () => {
+    if (!isPageClosing && !mqttConnected) connectGlobalOnline();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !isPageClosing && !mqttConnected) connectGlobalOnline();
   });
   window.addEventListener('beforeunload', () => {
     isPageClosing = true;
